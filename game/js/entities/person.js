@@ -11,6 +11,8 @@ import {
   initInjuries, legsDisabled, injuryText, bulletTrauma, impactTrauma, checkTearing, updateSpurts, healInjuries, fatalLoss,
 } from './injury.js';
 import { initChem, updateChem, chemBoost, chemStatus, clearChem } from './chem.js';
+import { initReactions, react, applyReactions, staggerVelocity, onDeath } from './reactions.js';
+import { addWoundHole, popEye, breakJaw, headLocal, updateSoft, healSoft } from '../characters/softbones.js';
 
 export const ST = {
   ACTIVE: 'active',
@@ -136,6 +138,7 @@ export class Person extends Entity {
     this.standH = this.sk.centers[B.PELVIS][1] - 0.015;
     initInjuries(this);
     initChem(this);
+    initReactions(this);
 
     if (!opts.headless) {
       this.ch = createCharacterMesh(type, this.outfit, opts.quality || 'high');
@@ -300,8 +303,11 @@ export class Person extends Entity {
     switch (this.state) {
       case ST.ACTIVE: {
         const v = pel.linvel();
-        const slip = Math.hypot(v.x - Math.sin(this.heading) * this.desiredSpeed, v.z - Math.cos(this.heading) * this.desiredSpeed);
-        this.slip = slip > 2.0 && this.stateTime > 0.6 ? (this.slip || 0) + dt : 0;
+        // (being knocked back by a hit is expected movement, not slipping)
+        const st = this.stagger;
+        const slip = Math.hypot(v.x - Math.sin(this.heading) * this.desiredSpeed - (st?.x ?? 0), v.z - Math.cos(this.heading) * this.desiredSpeed - (st?.z ?? 0));
+        // running people turn sharply, so they get more leeway before it counts as slipping
+        this.slip = slip > 2.0 + 0.4 * this.desiredSpeed && this.stateTime > 0.6 ? (this.slip || 0) + dt : 0;
         const airLimit = this.jumpTime > 0 ? 1.4 : 0.35;
         if (tilt > 0.85 || (this.height < this.standH * 0.62 && this.jumpTime <= 0) || this.stun > 0.6 || (this.airTime > airLimit && !this.held) || this.slip > 0.1) {
           this.fall();
@@ -380,14 +386,18 @@ export class Person extends Entity {
         break;
       }
       case ST.UNCONSCIOUS:
+        lerpPose(p, POSE_PROTECT, POSE_STAND, 0.6);
         strength = 0.03;
         break;
       case ST.DEAD:
+        lerpPose(p, POSE_PROTECT, POSE_STAND, 0.6);
         strength = Math.max(0, 0.3 - this.stateTime * 0.6);
         break;
       default:
         break;
     }
+    const rs = applyReactions(this, p, dt);
+    if (rs !== null) strength = rs;
     // electrocution: every muscle fires at random (dead bodies twitch too)
     if (this.shockTime > 0) {
       this.shockTime -= dt;
@@ -454,8 +464,10 @@ export class Person extends Entity {
 
     // horizontal drive toward desired velocity
     if (this.state === ST.ACTIVE) {
-      const dvx = Math.sin(this.heading) * this.desiredSpeed - pv.x;
-      const dvz = Math.cos(this.heading) * this.desiredSpeed - pv.z;
+      // a hit knocks people back a step or two
+      const sv = staggerVelocity(this, dt);
+      const dvx = Math.sin(this.heading) * this.desiredSpeed + (sv ? sv.x : 0) - pv.x;
+      const dvz = Math.cos(this.heading) * this.desiredSpeed + (sv ? sv.z : 0) - pv.z;
       const maxA = 4;
       let ax = dvx * 4;
       let az = dvz * 4;
@@ -766,6 +778,10 @@ export class Person extends Entity {
     }
     this.blood = Math.max(0, this.blood - this.bleed * dt);
     this.bleed *= Math.exp(-dt / 25);
+    if (this.heartTimer != null) {
+      this.heartTimer -= dt;
+      if (this.heartTimer <= 0) this.die('heart');
+    }
     this.pain = Math.max(0, this.pain - dt * 0.03);
     this.stun = Math.max(0, this.stun - dt * 0.8);
     this.voiceCooldown -= dt;
@@ -785,6 +801,7 @@ export class Person extends Entity {
     this.setState(ST.DEAD);
     this.deathTime = 0;
     this.cause = cause;
+    onDeath(this, cause);
     this.game.events?.emit('death', this);
   }
 
@@ -810,6 +827,7 @@ export class Person extends Entity {
     this.pain = Math.min(1, this.pain + dmg / 45);
     this.stun += dmg / (info.kind === 'bullet' ? 45 : 30);
     this.lastHit = this.time;
+    react(this, part, info.point, info.dir, dmg, info.kind);
     if (info.kind === 'bullet' || info.kind === 'cut') {
       if (!this.dummy) this.bleed += dmg * 0.05 * (info.bleed ?? 1);
       if (info.point) this.addWound(part, info.point);
@@ -842,6 +860,13 @@ export class Person extends Entity {
     if (this.ch && info.kind === 'explosion' && info.point) {
       paintDamage(this.ch, part, info.point, 0.25, Math.min(1, dmg / 40), 1);
     }
+    // the hole itself: a dark patch in the skin plus a sharp hole decal on the surface
+    if (this.ch && info.point && (info.kind === 'bullet' || info.kind === 'cut')) {
+      paintDamage(this.ch, part, info.point, info.kind === 'cut' ? 0.011 : 0.0075 + Math.min(0.006, dmg * 0.00015), 1, 1);
+      if (info.dir) addWoundHole(this, part, info.point, info.dir, info.kind === 'cut' ? 0.03 : 0.016 + Math.min(0.012, dmg * 0.00025), info.kind === 'cut');
+    }
+    if (part === B.HEAD && this.ch && info.point) this.headTrauma(info, dmg);
+    if ((info.kind === 'bullet' || info.kind === 'cut') && part === B.CHEST && info.point && !this.dummy) this.organHit(info.point);
     if (info.kind === 'bullet' && info.dir) bulletTrauma(this, part, info.amount, info.dir);
   }
 
@@ -885,6 +910,40 @@ export class Person extends Entity {
         const v = b.linvel();
         fx.addDrop(p, new THREE.Vector3(v.x * 0.5 + (Math.random() - 0.5) * 0.3, v.y * 0.5 - 0.2, v.z * 0.5 + (Math.random() - 0.5) * 0.3), 0.01 + Math.random() * 0.012);
       }
+      // blood runs down the body (world-down, so it follows however they are lying)
+      this.runTimer = (this.runTimer ?? 0) - dt;
+      if (this.runTimer <= 0 && this.ch) {
+        this.runTimer = 0.3;
+        // (painting walks every vertex, so only the latest few wounds and only until they have run out)
+        for (const w of this.wounds.slice(-3)) {
+          if ((w.run ?? 0) >= 0.2) continue;
+          w.run = Math.min(0.2, (w.run ?? 0) + 0.012 * Math.min(2, this.bleed));
+          const b = this.ragdoll.bodies[w.part];
+          const t = b.translation();
+          const r = b.rotation();
+          _q.set(r.x, r.y, r.z, r.w);
+          const p = _v2.copy(w.local).applyQuaternion(_q).add(_v.set(t.x, t.y, t.z));
+          p.y -= w.run;
+          p.x += (Math.random() - 0.5) * 0.01;
+          paintDamage(this.ch, w.part, p, 0.011, 0.55, 0);
+        }
+      }
+    }
+    // a punctured lung: coughing up blood
+    if (this.lungHit && this.alive && this.conscious) {
+      this.coughTimer -= dt;
+      if (this.coughTimer <= 0) {
+        this.coughTimer = 1.4 + Math.random() * 2.2;
+        const h = this.ragdoll.bodies[B.HEAD];
+        const t = h.translation();
+        const r = h.rotation();
+        _q.set(r.x, r.y, r.z, r.w);
+        const fwd = new THREE.Vector3(0, -0.15, 1).applyQuaternion(_q).normalize();
+        const mouth = new THREE.Vector3(0, -0.045, 0.09).applyQuaternion(_q).add(_v.set(t.x, t.y, t.z));
+        fx.bloodBurst(mouth, fwd, 0.35);
+        if (this.ch) paintDamage(this.ch, B.HEAD, mouth, 0.03, 0.6, 0);
+        this.game.audio?.impact('flesh', 0.25, mouth);
+      }
     }
     const lying = this.state === ST.DOWN || this.state === ST.DEAD || this.state === ST.UNCONSCIOUS;
     if (lying && this.bleed > 0.3 && this.stateTime > 1) {
@@ -902,10 +961,46 @@ export class Person extends Entity {
   }
 
   /** Paint a bullet wound without dealing damage (used for exit wounds). */
-  wound(part, point, scale = 1) {
-    if (this.dummy || !this.ch || this.game.settings?.blood === false) return;
+  wound(part, point, scale = 1, dir = null) {
+    if (!this.ch) return;
+    paintDamage(this.ch, part, point, 0.009 * scale, 1, 1);
+    if (dir) addWoundHole(this, part, point, dir, 0.02 * scale);
+    if (this.dummy || this.game.settings?.blood === false) return;
     paintDamage(this.ch, part, point, 0.026 * scale, 1, 0);
     paintDamage(this.ch, part, point, 0.07 * scale, 0.3, 0);
+    this.addWound(part, point);
+  }
+
+  /** Hits to the face can knock an eye out or break the jaw. */
+  headTrauma(info, dmg) {
+    const l = headLocal(this, info.point);
+    const eyeSide = l.x < 0 ? 0 : 1;
+    if (info.kind === 'bullet' || info.kind === 'cut') {
+      if (l.z > 0.03 && l.y > -0.025 && l.y < 0.05 && Math.random() < 0.6) popEye(this, eyeSide);
+      if (l.y < -0.03 && l.z > -0.01 && Math.random() < 0.6) breakJaw(this);
+    } else if (info.kind === 'blunt' && dmg > 12) {
+      if (Math.random() < 0.3) breakJaw(this);
+      if (Math.random() < 0.15) popEye(this, eyeSide);
+    } else if (info.kind === 'explosion' && dmg > 20) {
+      if (Math.random() < 0.4) popEye(this);
+      if (Math.random() < 0.4) breakJaw(this);
+    }
+  }
+
+  /** A shot or stab in the chest: the heart stops within seconds, a lung makes them cough blood. */
+  organHit(point) {
+    const b = this.ragdoll.bodies[B.CHEST];
+    const t = b.translation();
+    const r = b.rotation();
+    _q.set(r.x, r.y, r.z, r.w).invert();
+    const l = _v.set(point.x - t.x, point.y - t.y, point.z - t.z).applyQuaternion(_q);
+    if (Math.hypot(l.x - 0.02, l.y + 0.035, l.z - 0.035) < 0.055) {
+      this.bleed += 6;
+      if (this.heartTimer == null) this.heartTimer = 1.5 + Math.random() * 2.5;
+    } else if (Math.abs(l.x) > 0.02 && l.y > -0.09 && l.y < 0.1) {
+      this.lungHit = true;
+      this.coughTimer = 0.6;
+    }
   }
 
   /** Called from the physics impact listener. impulse in N*s. */
@@ -947,6 +1042,9 @@ export class Person extends Entity {
     this.fear = 0;
     this.pale = 0;
     this.wounds.length = 0;
+    this.lungHit = false;
+    this.heartTimer = null;
+    healSoft(this);
     if (this.ch) {
       clearDamage(this.ch);
       this.ch.material.userData.uniforms.uPale.value = 0;
@@ -967,8 +1065,10 @@ export class Person extends Entity {
   update(dt) {
     if (!this.ch) return;
     this.syncBones();
+    updateSoft(this, dt);
     this.updateBleeding(dt);
     if (!this.dummy) updateSpurts(this, dt);
+    for (const g of this.guts) g.update();
     // eyes
     let lid = -0.45;
     if (this.state === ST.DEAD) lid = 0.12;
@@ -1019,7 +1119,10 @@ export class Person extends Entity {
   destroy() {
     if (this.removed) return;
     super.destroy();
+    for (const g of this.guts) g.destroy();
     this.ragdoll.destroy();
+    for (const m of this.ch?.organs ?? []) m.geometry.dispose();
+    this.ch?.skeleton.dispose();
     if (this.ch) {
       this.game.scene.remove(this.ch.root);
       // template buffers are shared between people: detach them so dispose() only frees ours

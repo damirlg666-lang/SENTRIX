@@ -8,6 +8,7 @@ import { B } from './characters/skeleton.js';
 import { carModel } from './entities/vehicle.js';
 import { PROPS } from './catalog/props.js';
 import { ST } from './entities/person.js';
+import { groundHeight } from './world/map.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -144,7 +145,7 @@ export class UI {
     const t = this.tools;
     for (const b of $('toolbar').children) b.classList.toggle('active', !t.spawnItem && b.dataset.tool === t.active);
     const wb = $('weapon-bar');
-    if (t.active === 'weapon' && !t.spawnItem) {
+    if (t.active === 'weapon' && !t.spawnItem && !t.scoped) {
       wb.classList.remove('hidden');
       wb.innerHTML = '';
       WEAPONS.forEach((w, i) => {
@@ -170,8 +171,8 @@ export class UI {
       });
     } else wb.classList.add('hidden');
     const weaponMode = t.active === 'weapon' && !t.spawnItem;
-    $('crosshair').classList.toggle('hidden', !weaponMode);
-    document.getElementById('view').style.cursor = weaponMode ? 'none' : t.spawnItem ? 'copy' : t.active === 'hand' ? 'grab' : 'crosshair';
+    $('crosshair').classList.toggle('hidden', !weaponMode || t.scoped);
+    document.getElementById('view').style.cursor = weaponMode || t.piloting ? 'none' : t.spawnItem ? 'copy' : t.active === 'hand' ? 'grab' : 'crosshair';
   }
 
   // ------------------------------------------------------------------ catalog
@@ -254,6 +255,9 @@ export class UI {
           } else if (item.id === 'car') {
             obj = carModel(0xb3151b);
             this.thumbs.set(item.id, tr.render(obj, [1.2, 0.5, 1.3]));
+          } else if (item.model) {
+            obj = item.model();
+            this.thumbs.set(item.id, tr.render(obj, [1.2, 0.75, 1.6]));
           } else if (item.id === 'brickWall') {
             obj = new THREE.Group();
             for (let r = 0; r < 5; r++) {
@@ -310,6 +314,8 @@ export class UI {
       g.clearAll();
       this.toast('Cleared');
     });
+    $('btn-fullscreen').addEventListener('click', () => this.setFullscreen(!this.isFullscreen()));
+    for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener(ev, () => this.syncFullscreen());
     $('btn-settings').addEventListener('click', () => this.openModal('settings'));
     $('btn-help').addEventListener('click', () => this.openModal('help'));
     for (const el of document.querySelectorAll('[data-close]')) el.addEventListener('click', () => this.closeModal(el.dataset.close));
@@ -322,6 +328,61 @@ export class UI {
 
   undo() {
     if (this.game.undo()) this.toast('Removed last spawn');
+  }
+
+  isFullscreen() {
+    return !!(document.fullscreenElement || document.webkitFullscreenElement);
+  }
+
+  /**
+   * Enter or leave full screen (has to run from a click or key press). Inside an embed that is
+   * not allowed to go full screen (a Google Sites embed, for one) the game opens in its own tab
+   * instead, where full screen works.
+   */
+  async setFullscreen(on) {
+    const el = document.documentElement;
+    const embedded = window.self !== window.top;
+    if (on && embedded && !document.fullscreenEnabled && !document.webkitFullscreenEnabled) {
+      this.openInNewTab();
+      this.syncFullscreen();
+      return;
+    }
+    try {
+      if (on && !this.isFullscreen()) {
+        if (el.requestFullscreen) await el.requestFullscreen({ navigationUI: 'hide' });
+        else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+        else throw new Error('unsupported');
+      } else if (!on && this.isFullscreen()) {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else document.webkitExitFullscreen?.();
+      }
+    } catch {
+      if (embedded) this.openInNewTab();
+      else this.toast('Full screen is not available in this browser.');
+    }
+    this.syncFullscreen();
+  }
+
+  /** Open a fresh copy of the game in a new tab (the single-file build carries its own source). */
+  openInNewTab() {
+    let url = location.href;
+    try {
+      const src = window.PAGE_SOURCE?.();
+      if (src) url = URL.createObjectURL(new Blob([src], { type: 'text/html' }));
+    } catch {
+      /* fall back to this page's address */
+    }
+    const w = window.open(url, '_blank');
+    this.toast(w ? 'Full screen is not allowed inside this embed, so the game opened in a new tab — use full screen there.' : 'Full screen is not allowed here and pop-ups are blocked. Allow pop-ups for this site to open the game in its own tab.');
+  }
+
+  syncFullscreen() {
+    const on = this.isFullscreen();
+    const b = $('btn-fullscreen');
+    b.classList.toggle('active', on);
+    b.title = on ? 'Exit full screen' : 'Full screen';
+    b.querySelector('path').setAttribute('d', on ? 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5' : 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5');
+    $('set-fullscreen').checked = on;
   }
 
   toggleSlowmo() {
@@ -409,6 +470,7 @@ export class UI {
         g.saveSettings();
       });
     };
+    $('set-fullscreen').addEventListener('change', (e) => this.setFullscreen(e.target.checked));
     toggle('set-blood', 'blood');
     toggle('set-ai', 'ai');
     toggle('set-fps', 'fps', (v) => {
@@ -419,6 +481,11 @@ export class UI {
   // ------------------------------------------------------------------ feedback
   onToolEvent(type, data) {
     if (type === 'toast') this.toast(data);
+    if (type === 'scope') {
+      $('scope').classList.toggle('hidden', !data);
+      this.refreshToolbar();
+    }
+    if (type === 'fly') this.setFlyView(data);
     if (type === 'tool' || type === 'weapon' || type === 'spawn') {
       this.refreshToolbar();
       if (type === 'spawn') this.renderCatalogItems();
@@ -442,6 +509,7 @@ export class UI {
       const w = t.weapon;
       const verb = { stab: 'stab with the', slash: 'swing the', chop: 'chop with the' }[w.melee] || 'fire the';
       h = `<b>Click</b> to ${verb} ${w.name.toLowerCase()}${w.auto ? ' (hold for auto)' : ''} · <b>R</b> next weapon`;
+      if (w.scope) h = t.scoped ? '<b>Move the mouse</b> to aim · <b>Click</b> fire · <b>Wheel</b> zoom · <b>Shift</b> hold breath · <b>Z</b> or <b>Esc</b> leave the scope' : h + ' · hold <b>right mouse</b> or press <b>Z</b> to aim with the scope';
     }
     else if (t.active === 'explode') h = '<b>Click</b> anywhere to make an explosion · pick the size above';
     else if (t.active === 'rope') h = t.ropeStart ? '<b>Click</b> the second point to tie the rope · <b>Esc</b> cancel' : '<b>Click</b> two points to tie them together (people, props or the world)';
@@ -449,8 +517,11 @@ export class UI {
     else if (t.active === 'freeze') h = '<b>Click</b> to freeze or unfreeze. On people it pins the body part you click';
     else if (t.active === 'heal') h = '<b>Click</b> someone to heal or revive them';
     else if (t.active === 'delete') h = '<b>Click</b> to delete · <b>Ctrl+Z</b> undo last spawn';
-    else if (t.active === 'control') h = t.controlled ? '<b>WASD</b> walk · <b>Shift</b> run · <b>Space</b> jump · <b>Click</b> punch · <b>Esc</b> let go' : '<b>Click</b> a person to take control of them';
-    h += '<br><b>Right drag</b> look · <b>WASD</b> move · <b>Tab</b> spawn menu · <b>H</b> help';
+    else if (t.active === 'control') {
+      if (t.piloting) h = '<b>Mouse</b> or <b>arrows</b> steer · <b>W</b> fly where you look · <b>S</b> back · <b>A</b>/<b>D</b> sideways · <b>Space</b>/<b>E</b> up · <b>Q</b> down · <b>Shift</b> boost · <b>Click</b> or <b>G</b> blow up · <b>V</b> view · <b>Esc</b> let go';
+      else h = t.controlled ? '<b>WASD</b> walk · <b>Shift</b> run · <b>Space</b> jump · <b>Click</b> punch · <b>Esc</b> let go' : '<b>Click</b> a person to take control of them, or a drone to fly it';
+    }
+    if (!t.freeLook) h += '<br><b>Right drag</b> look · <b>WASD</b> move · <b>Tab</b> spawn menu · <b>H</b> help';
     $('hint').innerHTML = h;
   }
 
@@ -475,6 +546,7 @@ export class UI {
       this.fpsTime = 0;
       if (g.settings.fps) $('stat-fps').textContent = `${this.fps} fps`;
     }
+    this.updateFly(dt);
     // crosshair follows the pointer
     const t = this.tools;
     const ch = $('crosshair');
@@ -485,11 +557,67 @@ export class UI {
     this.updateHoverTip();
   }
 
+  // ------------------------------------------------------------------ drone camera
+  setFlyView(view) {
+    const el = $('fpv');
+    el.classList.toggle('hidden', !view || view === 'lost');
+    el.classList.toggle('chase', view === 'chase');
+    $('fpv-mode').textContent = view === 'chase' ? 'CHASE' : 'FPV';
+    if (view === 'fpv' || view === 'chase') this.flyTime ??= 0;
+    else this.flyTime = null;
+    if (view === 'lost') {
+      this.lostTimer = 1.4;
+      $('fpv-lost').classList.remove('hidden');
+    }
+    this.flyStat = 0;
+    this.refreshToolbar();
+  }
+
+  updateFly(dt) {
+    if (this.lostTimer > 0) {
+      this.lostTimer -= dt;
+      const el = $('fpv-lost');
+      if (this.lostTimer <= 0) el.classList.add('hidden');
+      else {
+        el.style.opacity = Math.min(1, this.lostTimer / 0.35);
+        const cv = el.querySelector('canvas');
+        const ctx = cv.getContext('2d');
+        const img = ctx.createImageData(cv.width, cv.height);
+        const d = img.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const v = Math.random() * 200;
+          d[i] = d[i + 1] = d[i + 2] = v;
+          d[i + 3] = 255;
+        }
+        ctx.putImageData(img, 0, 0);
+      }
+    }
+    const drone = this.tools.piloting;
+    if (!drone || this.flyTime == null) return;
+    this.flyTime += dt;
+    this.flyStat -= dt;
+    if (this.flyStat > 0) return;
+    this.flyStat = 0.1;
+    const t = drone.body.translation();
+    const v = drone.body.linvel();
+    const sec = Math.floor(this.flyTime);
+    $('fpv-time').textContent = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+    $('fpv-alt').textContent = Math.max(0, t.y - 0.09 - groundHeight(t.x, t.z)).toFixed(1);
+    $('fpv-spd').textContent = Math.round(Math.hypot(v.x, v.y, v.z) * 3.6);
+    let best = Infinity;
+    for (const e of this.game.entities) {
+      if (e.kind !== 'person' || !e.alive || !e.attached?.[2]) continue;
+      const c = e.bodies[2].translation();
+      best = Math.min(best, Math.hypot(c.x - t.x, c.y - t.y, c.z - t.z));
+    }
+    $('fpv-tgt').textContent = isFinite(best) ? `${best.toFixed(best < 10 ? 1 : 0)} m` : '--';
+  }
+
   updateHoverTip() {
     const tip = $('hover-tip');
     const t = this.tools;
     const e = t.grab?.entity || t.hover?.owner?.entity;
-    if (!e || e.kind === 'static' || this.pointerOverUI) {
+    if (!e || e.kind === 'static' || this.pointerOverUI || t.freeLook) {
       tip.classList.add('hidden');
       return;
     }
@@ -502,7 +630,7 @@ export class UI {
     if (e.kind === 'person') {
       frac = Math.max(0, Math.min(e.health, e.blood) / 100);
       state = e.statusText();
-      if (e.alive && e.bleed > 0.4) state += ' · bleeding';
+      if (e.alive && e.bleed > 0.4 && !state.startsWith('Bleeding')) state += ' · bleeding';
       if (e.state === ST.DEAD) frac = 0;
     } else if (isFinite(e.maxHealth)) {
       frac = Math.max(0, e.health / e.maxHealth);
@@ -512,7 +640,7 @@ export class UI {
     }
     if (e.kind === 'prop' && e.fuse > 0) state = `Exploding in ${e.fuse.toFixed(1)}s`;
     else if (e.kind === 'prop' && e.def.explosive && e.def.fuseTime) state = 'Press G to arm';
-    else if (e.kind === 'prop' && e.def.onActivate) state = e.on ? 'Running · G to stop' : 'Press G to start';
+    else if (e.kind === 'prop' && e.def.onActivate) state = e.def.statusText ? e.def.statusText(e) : e.launched ? 'Launched!' : e.on ? 'Running · G to stop' : 'Press G to start';
     else if (e.kind === 'prop' && e.fill !== undefined) state = e.fill > 0 ? (e.embedded ? 'Injecting…' : 'Place it on someone') : 'Empty';
     if (e.frozen) state = 'Frozen';
     bar.classList.toggle('hidden', frac === null);
